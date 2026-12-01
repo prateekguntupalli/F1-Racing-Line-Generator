@@ -3,6 +3,12 @@ from scipy.interpolate import splprep, splev
 from scipy.optimize import minimize
 
 
+class OptimizationCancelled(Exception):
+    def __init__(self, best_alphas=None):
+        super().__init__("optimization cancelled")
+        self.best_alphas = best_alphas
+
+
 def build_control_points(
     left_edge:  np.ndarray,
     right_edge: np.ndarray,
@@ -46,12 +52,17 @@ def minimum_curvature_guess(
     n_points:   int = 100,
     iterations: int = 200,
     step:       float = 0.01,
+    progress    = None,
+    should_cancel = None,
 ) -> np.ndarray:
     from Track.curvature import compute_curvature
 
     alphas = np.full(n_points, 0.5)
 
-    for _ in range(iterations):
+    for it in range(iterations):
+        if should_cancel and should_cancel():
+            raise OptimizationCancelled()
+
         path  = alphas_to_path(alphas, left_edge, right_edge)
         kappa = compute_curvature(path)
 
@@ -77,6 +88,9 @@ def minimum_curvature_guess(
 
         alphas = np.clip(alphas - step * gradient, 0.0, 1.0)
 
+        if progress:
+            progress("guess", it + 1, iterations, None)
+
     return alphas
 
 
@@ -92,6 +106,9 @@ def optimize_racing_line(
     convergence: float = 0.001,
     max_iter: int   = 500,
     verbose: bool  = True,
+    guess_iterations: int = 200,
+    progress = None,
+    should_cancel = None,
 ) -> tuple:
     
     from Track.curvature import compute_curvature
@@ -103,8 +120,12 @@ def optimize_racing_line(
     from Weather.aquaplaning import get_aquaplaning_mask_for_alphas
 
     iteration_count = [0]
+    best = {"total": float("inf"), "alphas": None, "lap": None}
 
     def cost(alphas: np.ndarray) -> float:
+        if should_cancel and should_cancel():
+            raise OptimizationCancelled(best["alphas"])
+
         alphas = clamp_alphas(alphas)
 
         path         = alphas_to_path(alphas, left_edge, right_edge)
@@ -126,14 +147,22 @@ def optimize_racing_line(
 
         total = lap_time + penalty
 
+        if total < best["total"]:
+            best.update(total=total, alphas=alphas.copy(), lap=lap_time)
+
         iteration_count[0] += 1
+        if progress:
+            progress("optimize", iteration_count[0] // (n_points + 1), max_iter, best["lap"])
         if verbose and iteration_count[0] % 10 == 0:
             print(f"  Iter {iteration_count[0]:4d} — lap time: {format_lap_time(lap_time)}  penalty: {penalty:.3f}")
 
         return total
 
     print("Computing minimum curvature initial guess...")
-    alphas_init = minimum_curvature_guess(left_edge, right_edge, n_points)
+    alphas_init = minimum_curvature_guess(
+        left_edge, right_edge, n_points, iterations=guess_iterations,
+        progress=progress, should_cancel=should_cancel,
+    )
 
     lap_time_init = compute_lap_time(
         alphas_to_path(alphas_init, left_edge, right_edge),
@@ -147,18 +176,24 @@ def optimize_racing_line(
 
     bounds = build_bounds(n_points)
 
-    result = minimize(
-        cost,
-        alphas_init,
-        method  = "SLSQP",
-        bounds  = bounds,
-        options = {
-            "maxiter": max_iter,
-            "ftol":    convergence,
-        },
-    )
+    try:
+        result = minimize(
+            cost,
+            alphas_init,
+            method  = "SLSQP",
+            bounds  = bounds,
+            options = {
+                "maxiter": max_iter,
+                "ftol":    convergence,
+            },
+        )
+        alphas_raw, converged = result.x, result.success
+    except OptimizationCancelled as stop:
+        if stop.best_alphas is None:
+            raise
+        alphas_raw, converged = stop.best_alphas, False
 
-    alphas_final = clamp_alphas(result.x)
+    alphas_final = clamp_alphas(alphas_raw)
     path_final   = alphas_to_path(alphas_final, left_edge, right_edge)
     kappa_final  = compute_curvature(path_final)
 
@@ -173,7 +208,7 @@ def optimize_racing_line(
     lap_time_final = compute_lap_time(path_final, v_final)
 
     print(f"\nOptimization complete.")
-    print(f"  Converged : {result.success}")
+    print(f"  Converged : {converged}")
     print(f"  Iterations : {iteration_count[0]}")
     print(f"  Initial time : {format_lap_time(lap_time_init)}")
     print(f"  Final time : {format_lap_time(lap_time_final)}")
